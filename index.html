@@ -142,8 +142,11 @@ textarea.in{min-height:140px;resize:vertical;line-height:1.6}
 <script>
 'use strict';
 const APP_NAME = 'メモレシピ';
-const APP_VER = '1.1.0';
+const APP_VER = '1.1.1';
 const STORE_KEY = 'memorecipe_v1';
+// 起動時のシード取り込み（配布レシピ）。中身を差し替えて再配布するときは SEED_VER を上げる
+const SEED_VER = 1;
+const SEED_URL = './memorecipe_import_129.json';
 
 /*CORE-START*/
 // 画面に依存しない処理（node のテストからも読み込む）
@@ -298,13 +301,16 @@ const Core = (function () {
     for (const k of Object.keys(o)) if (k !== '__proto__') c[k] = o[k];
     return c;
   }
-  function mergeRecipes(current, incoming) {
+  // deletedIds：削除したレシピの id（墓標）。マージで新規追加しない
+  function mergeRecipes(current, incoming, deletedIds) {
     const out = current.slice();
     const index = new Map();
+    const tombs = new Set(deletedIdsOf({ deletedIds }));
     out.forEach((r, i) => { if (r && typeof r.id === 'string' && r.id) index.set(r.id, i); });
-    let added = 0, updated = 0, same = 0, skipped = 0;
+    let added = 0, updated = 0, same = 0, skipped = 0, tomb = 0;
     for (const inc of incoming) {
       if (!inc || typeof inc !== 'object' || Array.isArray(inc) || typeof inc.id !== 'string' || !inc.id.trim()) { skipped++; continue; }
+      if (!index.has(inc.id) && tombs.has(inc.id)) { tomb++; continue; }
       if (index.has(inc.id)) {
         const i = index.get(inc.id);
         const prev = view(out[i]);
@@ -325,7 +331,7 @@ const Core = (function () {
         added++;
       }
     }
-    return { recipes: out, added, updated, same, skipped };
+    return { recipes: out, added, updated, same, skipped, tomb };
   }
 
   // 初回の見本で、手を付けていないもの（マージ取り込み時に片付ける）
@@ -333,6 +339,28 @@ const Core = (function () {
     const v = view(r);
     return v.title === '（見本）肉じゃが' && v.source === '見本です。いらなければ削除してください' &&
       v.createdAt === v.updatedAt && !v.fav && !v.cookedLog.length;
+  }
+
+  // マージの計画（手動の「追加で読み込む」と起動時のシード取り込みで共通）。
+  // 新規が1件でもあれば、手を付けていない見本は片付ける。保存データはここでは書き換えない
+  function planMerge(current, incoming, deletedIds) {
+    const res = mergeRecipes(current, incoming, deletedIds);
+    const samples = res.added ? res.recipes.filter(isUntouchedSample) : [];
+    return Object.assign(res, { samples, recipes: res.recipes.filter(r => !samples.includes(r)) });
+  }
+
+  // シード取り込みの版（無い・壊れた値は 0）と墓標（文字列 id だけ）
+  function seedVersionOf(d) {
+    const v = d && d.seedVersion;
+    return Number.isInteger(v) && v > 0 ? v : 0;
+  }
+  function deletedIdsOf(d) {
+    const a = d && Array.isArray(d.deletedIds) ? d.deletedIds : [];
+    return [...new Set(a.filter(s => typeof s === 'string' && s))];
+  }
+  function addDeletedId(list, id) {
+    const a = deletedIdsOf({ deletedIds: list });
+    return (typeof id === 'string' && id && !a.includes(id)) ? a.concat([id]) : a;
   }
 
   function allTags(recipes) {
@@ -379,7 +407,7 @@ const Core = (function () {
   return { isoLocal, makeId, sampleData, validateBackup, parseBackup, view, safeUrl, matches,
     filterRecipes, allTags, lines, splitTags, applyForm, toggleIndex,
     CATEGORIES, catOf, categoryCounts, SORTS, dateLocal, lastCooked, addCooked, undoCooked,
-    mergeRecipes, isUntouchedSample };
+    mergeRecipes, isUntouchedSample, planMerge, seedVersionOf, deletedIdsOf, addDeletedId };
 })();
 /*CORE-END*/
 
@@ -497,7 +525,9 @@ function renderList() {
   sortSel.value = state.sort;
   sortSel.addEventListener('change', () => { state.sort = sortSel.value; drawList(); });
   const listEl = el('ul', { class: 'list' });
-  setView(search, tiles, filters, el('div', { class: 'countrow' }, countEl, sortSel), listEl);
+  const seedSlot = el('div', { id: 'seedslot' });
+  setView(seedSlot, search, tiles, filters, el('div', { class: 'countrow' }, countEl, sortSel), listEl);
+  drawSeedNote();
 
   function drawTiles() {
     const cnt = Core.categoryCounts(data.recipes);
@@ -652,7 +682,10 @@ function renderDetail() {
     } }, 'チェックをリセット'),
     el('button', { type: 'button', class: 'btn dan', onclick: () => {
       if (!confirm('「' + (r.title || 'このレシピ') + '」を削除します。元に戻せません。よろしいですか？')) return;
-      data.recipes = data.recipes.filter(x => x !== raw); save(); go('recipes', 'list'); toast('削除しました');
+      data.recipes = data.recipes.filter(x => x !== raw);
+      // 墓標：配布レシピの再取り込みで生き返らないよう id を記録する
+      if (r.id) data.deletedIds = Core.addDeletedId(data.deletedIds, r.id);
+      save(); go('recipes', 'list'); toast('削除しました');
     } }, 'このレシピを削除')
   );
   window.scrollTo(0, y);
@@ -718,7 +751,9 @@ function renderEdit() {
     form.fav = fav;
     const ids = new Set(data.recipes.map(x => x && x.id));
     const rec = Core.applyForm(raw, form, new Date(), ids);
-    if (raw) data.recipes[data.recipes.indexOf(raw)] = rec;
+    // 編集中に元のレシピが一覧から外れていた場合（例：見本を開いている間にシード取り込みで片付いた）は追加として扱う
+    const at = raw ? data.recipes.indexOf(raw) : -1;
+    if (at >= 0) data.recipes[at] = rec;
     else data.recipes.push(rec);
     if (!save()) return;
     state.dirty = false;
@@ -745,7 +780,7 @@ function renderSettings() {
       el('div', { class: 'hint', text: '復元すると、今入っているレシピはすべて、バックアップの内容に置き換わります。' }),
       el('div', { class: 'small', style: 'margin-top:6px', text: '（ファイルの形式：JSON。保存場所：この端末のブラウザ内 localStorage）' })),
     el('div', { class: 'card notice' }, el('h2', { text: 'ご注意' }),
-      el('p', { text: '最初に使うときは、配布されたレシピデータ（memorecipe_import_129.json）を読み込むと、レシピ129件が入ります。' }),
+      el('p', { text: '開いたときに、レシピ129件が自動で入ります。入っていないときは、配布されたレシピデータ（memorecipe_import_129.json）を「レシピデータを追加で読み込む」から読み込むと入ります。' }),
       el('p', { text: 'レシピはこのiPhoneの中だけに保存されます。' }),
       el('p', { text: '機種変更のときは、先に書き出しをして、新しいiPhoneで読み込んでください。' }),
       el('p', { text: 'リンク先のページは、元のサイトが消えると開けなくなります。' }),
@@ -782,22 +817,23 @@ function pickFile(mode) {
 
 // 追加で読み込む（マージ）：id で照合して足す・内容を新しくする。利用者の状態は残す
 function mergeImport(obj) {
-  const res = Core.mergeRecipes(data.recipes, obj.recipes);
+  // 手を付けていない見本は、配布レシピを入れるときに片付ける。削除したレシピ（墓標）は足さない
+  const res = Core.planMerge(data.recipes, obj.recipes, data.deletedIds);
+  const tombNote = res.tomb ? `\n前に削除したレシピ ${res.tomb}件は足していません。` : '';
   if (!res.added && !res.updated) {
-    alert(`新しく足すレシピも、内容が変わったレシピもありませんでした（同じ内容${res.same}件）。今のレシピはそのままです。`);
+    alert(`新しく足すレシピも、内容が変わったレシピもありませんでした（同じ内容${res.same}件）。今のレシピはそのままです。` + tombNote);
     return;
   }
-  // 手を付けていない見本は、配布レシピを入れるときに片付ける
-  const samples = res.added ? res.recipes.filter(Core.isUntouchedSample) : [];
   if (!confirm(`追加 ${res.added}件・内容の更新 ${res.updated}件 を読み込みます。` +
     (res.updated ? '\n同じレシピは、読み込むデータの内容で書き換わります（お気に入り・作った記録はそのまま残ります）。' : '') +
-    (samples.length ? '\n見本のレシピ（肉じゃが）は片付けます。' : '') + '\nよろしいですか？')) return;
+    (res.samples.length ? '\n見本のレシピ（肉じゃが）は片付けます。' : '') + '\nよろしいですか？')) return;
   const before = data.recipes;
-  data.recipes = res.recipes.filter(r => !samples.includes(r));
+  data.recipes = res.recipes;
   if (!save()) { data.recipes = before; return; }
+  if (seedState === 'failed') seedState = 'idle'; // 手で入れたので失敗の案内は閉じる（seedVersion は立てず、次回起動で無害なマージが1回走る）
   state.query = ''; state.tag = ''; state.cat = ''; state.favOnly = false; state.listScroll = 0;
   alert(`読み込みました。\n追加 ${res.added}件・更新 ${res.updated}件` +
-    (res.same ? `（変更なし ${res.same}件）` : '') + (res.skipped ? `\n読み込めなかった行 ${res.skipped}件` : '') +
+    (res.same ? `（変更なし ${res.same}件）` : '') + (res.skipped ? `\n読み込めなかった行 ${res.skipped}件` : '') + tombNote +
     `\nレシピは全部で${data.recipes.length}件です。`);
   go('recipes', 'list');
 }
@@ -817,6 +853,7 @@ document.getElementById('fileIn').addEventListener('change', e => {
     data = obj;
     if (!data.settings || typeof data.settings !== 'object') data.settings = { fontLarge: false };
     if (!save()) { data = before; return; }
+    if (seedState === 'failed') seedState = 'idle'; // 復元したデータに seedVersion が無ければ次回起動で取り込みが走る
     applyFont();
     state.query = ''; state.tag = ''; state.cat = ''; state.favOnly = false; state.listScroll = 0;
     alert(`復元しました。レシピは${data.recipes.length}件です。`);
@@ -825,6 +862,57 @@ document.getElementById('fileIn').addEventListener('change', e => {
   rd.onerror = () => alert('読み込めませんでした。今のレシピはそのまま残っています。');
   rd.readAsText(file);
 });
+
+// ---------- 起動時のシード取り込み（配布レシピ129件） ----------
+// 状態: idle（何もしていない・済み）／loading（取得中）／failed（失敗。一覧の上に案内と「もう一度」）
+let seedState = 'idle';
+function drawSeedNote() {
+  const slot = document.getElementById('seedslot');
+  if (!slot) return;
+  if (seedState === 'loading') {
+    slot.hidden = false;
+    slot.replaceChildren(el('div', { class: 'note seednote', role: 'status', text: 'レシピを読み込んでいます…' }));
+  } else if (seedState === 'failed') {
+    slot.hidden = false;
+    slot.replaceChildren(el('div', { class: 'note seednote', role: 'alert' },
+      el('div', { text: 'レシピを読み込めませんでした。電波のよいところで「もう一度」を押してください。' }),
+      el('button', { type: 'button', class: 'btn', onclick: () => runSeed(true) }, 'もう一度')));
+  } else {
+    slot.hidden = true;
+    slot.replaceChildren();
+  }
+}
+// 取得→検証→マージ計画→一括反映→保存。成功したときだけ seedVersion を立てる。途中で失敗したら何も残さない
+async function runSeed(byUser) {
+  if (seedState === 'loading' || Core.seedVersionOf(data) >= SEED_VER) return;
+  seedState = 'loading'; drawSeedNote();
+  let obj = null;
+  try {
+    if (typeof fetch !== 'function') throw new Error('fetch unavailable');
+    const res = await fetch(SEED_URL, { cache: 'no-cache' });
+    if (!res || !res.ok) throw new Error('HTTP ' + (res && res.status));
+    obj = Core.parseBackup(await res.text());
+  } catch (e) { obj = null; }
+  if (Core.seedVersionOf(data) >= SEED_VER) { seedState = 'idle'; drawSeedNote(); return; } // 待っている間に復元等で済んだ
+  let plan = null;
+  if (obj) {
+    plan = Core.planMerge(data.recipes, obj.recipes, data.deletedIds);
+    const before = data.recipes, hadVer = Object.prototype.hasOwnProperty.call(data, 'seedVersion'), oldVer = data.seedVersion;
+    data.recipes = plan.recipes; data.seedVersion = SEED_VER;
+    if (!save()) {
+      data.recipes = before;
+      if (hadVer) data.seedVersion = oldVer; else delete data.seedVersion;
+      plan = null;
+    }
+  }
+  if (!plan) { seedState = 'failed'; drawSeedNote(); return; }
+  seedState = 'idle';
+  // 一覧（または見本を開いていて片付いた詳細）なら描き直す。編集中は入力を守るため描き直さない
+  if (state.tab === 'recipes' && (state.screen === 'list' || (state.screen === 'detail' && !findRecipe(state.id)))) {
+    state.screen = 'list'; render();
+  } else drawSeedNote();
+  if (byUser) toast(`レシピを読み込みました（全${data.recipes.length}件）`);
+}
 
 document.getElementById('tabs').addEventListener('click', e => {
   const b = e.target.closest('button[data-tab]');
@@ -839,6 +927,7 @@ document.getElementById('tabs').addEventListener('click', e => {
 loadData();
 applyFont();
 render();
+runSeed(false);
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
